@@ -621,6 +621,43 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_switch_back_from_the_spin_ship_logs_in_on_the_ship_flown() {
+        use crate::game::behaviours::auto_loadout::EquipOrder;
+        use crate::game::bot::FleetAsk;
+        let mut profile = profile();
+        profile.galaxy_gate.spin_ship_hangar = 2;
+        // On the spin ship, docked, nothing left to spin.
+        let mut world = world(92);
+        world.hangars = vec![(1, "ship_solace".into()), (2, "ship_phoenix".into())];
+        world.hangar_ships = vec![
+            (10, "ship_solace".into(), false),
+            (20, "ship_phoenix".into(), true),
+        ];
+        (world.gg.info_at, world.gg.spin_cost, world.gg.free) = (Some(0), 100, 0);
+        world.gg.gates.get_mut("alpha").unwrap().lives = 0;
+        world.equip_ready = true;
+        let mut gate = GalaxyGate::new(1);
+        let mut asked = None;
+        for now in (1000..=10_000).step_by(500) {
+            let mut orders = Orders::default();
+            gate.tick(&world, &profile, now, &mut orders);
+            if orders.equip.contains(&EquipOrder::Activate(10)) {
+                asked = Some(now);
+                break;
+            }
+        }
+        let asked = asked.expect("the switch back asked");
+        // Refused: logged in on the Solace instead, and not asked again meanwhile.
+        world.ship_activated = Some((false, "ship_solace".into(), asked + 100));
+        let mut orders = Orders::default();
+        gate.tick(&world, &profile, asked + 500, &mut orders);
+        assert!(orders.ask.contains(&FleetAsk::HangarHere(1)));
+        let mut orders = Orders::default();
+        gate.tick(&world, &profile, asked + 60_000, &mut orders);
+        assert!(orders.equip.is_empty() && !orders.ask.contains(&FleetAsk::HangarHere(1)));
+    }
+
+    #[test]
     fn with_no_gate_to_run_it_spins_the_enabled_gates_by_priority() {
         let mut profile = profile();
         let kappa = GateRow {

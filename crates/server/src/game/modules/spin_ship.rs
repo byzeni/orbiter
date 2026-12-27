@@ -1,10 +1,12 @@
 //! Spin on ship, the Galaxy Gate's: a spin's hull reward goes onto the ship flown, so the gates
 //! are spun on another (a cheap one never flown). The ship flown only looks at what's due; once a
 //! batch of [`SWITCH_SPINS`] can be paid, outside any gate, it's flown home (see
-//! [`SpinShip::wants_home`]), docks at the home station and switches to the spin ship (`HangarShipActivateShipRequest`). The game puts the account
-//! where the spin ship is parked, docked: there it spins until nothing's left, never flown (the
+//! [`SpinShip::wants_home`]), docks at the home station and switches to the spin ship
+//! (`HangarShipActivateShipRequest`). The game puts the account where the spin ship is parked,
+//! docked: there it spins until nothing's left, never flown (the
 //! bot holds everything else meanwhile, see [`on_spin_ship`]), then switches back from its dock.
-//! A refused switch to the spin ship pauses it; a refused switch back is asked again.
+//! A refused switch to the spin ship pauses it; a refused switch back (the 5-2 pirate station,
+//! where the game may have parked it) logs in on the ship flown instead.
 
 use super::gate_spinner::{GateSpinner, Spins};
 use crate::api::GalaxyGateSettings;
@@ -25,6 +27,8 @@ const DOCK_BUDGET: Ms = 120_000;
 const ANSWER: Ms = 15_000;
 /// After a failed switch to the spin ship, none for this long.
 const PAUSE: Ms = 1_800_000;
+/// A login on the ship flown given this long before the switch is asked again.
+const RELOG_WAIT: Ms = 180_000;
 /// The roster asked again at most this often while it's needed.
 const LIST_GAP: Ms = 30_000;
 
@@ -60,6 +64,8 @@ pub struct SpinShip {
     asked: Option<Ms>,
     paused_until: Ms,
     listed: Option<Ms>,
+    /// When the switch back was asked by logging in on the ship flown instead.
+    relogged: Option<Ms>,
     said: Said,
 }
 
@@ -220,14 +226,24 @@ impl SpinShip {
                     self.back = None;
                     return false;
                 }
+                if self.relogged.is_some_and(|at| now < at + RELOG_WAIT) {
+                    hold(world, now, orders);
+                    self.show(format!("logging in on {back_name}"));
+                    return true;
+                }
                 match self.switch(world, back.0, false, now, orders) {
                     Ok(()) => self.show(format!("switching back to {back_name}")),
                     Err(why) => {
-                        // Never flown on: asked again.
+                        // Refused where the spin ship's parked (5-2's pirate station): logged
+                        // in on it instead, which works anywhere.
+                        let hangar = world.hangar_of(&back.1);
                         self.log(format!(
-                            "no switch back to {back_name} ({why}): trying again"
+                            "no switch back to {back_name} ({why}): logging in on it"
                         ));
-                        (self.since, self.asked) = (now, None);
+                        if let Some(hangar) = hangar {
+                            orders.ask.push(FleetAsk::HangarHere(hangar));
+                        }
+                        (self.since, self.asked, self.relogged) = (now, None, Some(now));
                     }
                 }
                 true
@@ -253,7 +269,7 @@ impl SpinShip {
     }
 
     fn start(&mut self, phase: Phase, now: Ms, spinner: &mut GateSpinner) {
-        (self.phase, self.since, self.asked) = (phase, now, None);
+        (self.phase, self.since, self.asked, self.relogged) = (phase, now, None, None);
         spinner.forget();
     }
 
@@ -670,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_switch_back_is_asked_again_never_leaving_on_the_spin_ship() {
+    fn a_refused_switch_back_logs_in_on_the_ship_never_leaving_on_the_spin_ship() {
         let mut run = Run::new(2);
         let mut world = world(0);
         world.equip_ready = true;
@@ -682,19 +698,26 @@ mod tests {
         let (held, orders) = run.tick(&world, 2000);
         assert!(held);
         assert_eq!(orders.equip, vec![EquipOrder::Activate(SOLACE)]);
+        // Refused (the 5-2 pirate station): logged in on the Solace instead, nothing asked
+        // meanwhile.
         activated(&mut world, "ship_phoenix", false, 2500);
-        assert!(run.tick(&world, 3000).0);
-        // Asked again; no answer in time: asked again.
+        let (held, orders) = run.tick(&world, 3000);
+        assert!(held);
+        let hangar = world.hangar_of("ship_solace").unwrap();
+        assert_eq!(orders.ask, vec![FleetAsk::HangarHere(hangar)]);
         let (held, orders) = run.tick(&world, 4000);
+        assert!(held && orders.equip.is_empty() && orders.ask.is_empty());
+        // Still on it after a while: asked again; no answer in time: logged in on it again.
+        let at = 3000 + RELOG_WAIT;
+        let (held, orders) = run.tick(&world, at);
         assert!(held);
         assert_eq!(orders.equip, vec![EquipOrder::Activate(SOLACE)]);
-        run.tick(&world, 4000 + ANSWER);
-        let (held, orders) = run.tick(&world, 5000 + ANSWER);
+        let (held, orders) = run.tick(&world, at + ANSWER);
         assert!(held);
-        assert_eq!(orders.equip, vec![EquipOrder::Activate(SOLACE)]);
+        assert_eq!(orders.ask, vec![FleetAsk::HangarHere(hangar)]);
         // A disconnect: the roster comes again with the switch done.
         run.ship.joined();
-        activated(&mut world, "ship_solace", true, 30_000);
-        assert!(!run.tick(&world, 31_000).0);
+        activated(&mut world, "ship_solace", true, at + 30_000);
+        assert!(!run.tick(&world, at + 31_000).0);
     }
 }
