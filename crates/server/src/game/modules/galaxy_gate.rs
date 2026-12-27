@@ -336,7 +336,8 @@ impl GateKind for GalaxyGates {
         if self.spin_ship.holds().is_some() {
             return None;
         }
-        travel_target(world, profile)
+        // A batch due for the spin ship: home, where it's switched to.
+        travel_target(world, profile).or_else(|| self.spin_ship.wants_home.then(|| home(world))?)
     }
 
     fn tuning(&self, world: &World, profile: &Profile, gate: &Gate) -> Tuning {
@@ -584,6 +585,39 @@ mod tests {
         let mut orders = Orders::default();
         gate.tick(&world, &profile, 1000, &mut orders);
         assert!(orders.jump);
+    }
+
+    #[test]
+    fn a_batch_due_off_the_home_map_takes_the_ship_home_to_switch() {
+        let mut profile = profile();
+        profile.galaxy_gate.spin_ship_hangar = 2;
+        profile.galaxy_gate.spin.energy_only = true;
+        // On 5-3, no gate to run, a batch due.
+        let mut world = world(93);
+        world.hangars = vec![(1, "ship_solace".into()), (2, "ship_phoenix".into())];
+        world.hangar_ships = vec![
+            (10, "ship_solace".into(), true),
+            (20, "ship_phoenix".into(), false),
+        ];
+        (world.gg.info_at, world.gg.spin_cost, world.gg.free) = (Some(0), 100, 300);
+        world.gg.gates.get_mut("alpha").unwrap().lives = 0;
+        let mut gate = GalaxyGate::new(1);
+        let atlas = crate::game::atlas::Atlas::known();
+        for now in [1000, 2000, 2500] {
+            let mut orders = Orders::default();
+            gate.tick(&world, &profile, now, &mut orders);
+            // Never switched here.
+            assert!(orders.equip.is_empty());
+        }
+        assert_eq!(gate.travel(&world, &profile, &atlas, 2500), Some(1));
+        // Nothing due: no trip.
+        world.gg.free = 0;
+        world.hero.as_mut().unwrap().uridium = 0;
+        let mut gate = GalaxyGate::new(1);
+        for now in [1000, 2000, 2500] {
+            gate.tick(&world, &profile, now, &mut Orders::default());
+        }
+        assert_eq!(gate.travel(&world, &profile, &atlas, 2500), None);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Spin on ship, the Galaxy Gate's: a spin's hull reward goes onto the ship flown, so the gates
 //! are spun on another (a cheap one never flown). The ship flown only looks at what's due; once a
-//! batch of [`SWITCH_SPINS`] can be paid, outside any gate, on a map with a station, it docks there
-//! and switches to the spin ship (`HangarShipActivateShipRequest`). The game puts the account
+//! batch of [`SWITCH_SPINS`] can be paid, outside any gate, it's flown home (see
+//! [`SpinShip::wants_home`]), docks at the home station and switches to the spin ship (`HangarShipActivateShipRequest`). The game puts the account
 //! where the spin ship is parked, docked: there it spins until nothing's left, never flown (the
 //! bot holds everything else meanwhile, see [`on_spin_ship`]), then switches back from its dock.
 //! A refused switch to the spin ship pauses it; a refused switch back is asked again.
@@ -11,6 +11,7 @@ use crate::api::GalaxyGateSettings;
 use crate::game::atlas::GG_MAPS;
 use crate::game::behaviours::auto_loadout::{EquipOrder, dock_spot};
 use crate::game::bot::{FleetAsk, Orders};
+use crate::game::company::home_map;
 use crate::game::fmt::item_name;
 use crate::game::geometry::distance;
 use crate::game::said::Said;
@@ -47,6 +48,8 @@ type Ship = (i64, String);
 pub struct SpinShip {
     /// A gate's ready to run: no trip started meanwhile, the gate goes first.
     pub gate_ready: bool,
+    /// A batch is due off the home map: travel takes the ship home, where it's switched.
+    pub wants_home: bool,
     phase: Phase,
     /// The ship to go back to.
     back: Option<Ship>,
@@ -72,6 +75,7 @@ impl SpinShip {
         now: Ms,
         orders: &mut Orders,
     ) -> bool {
+        self.wants_home = false;
         if s.spin_ship_hangar <= 0 {
             if self.phase != Phase::Main {
                 *self = Self::default();
@@ -110,10 +114,15 @@ impl SpinShip {
                 {
                     return false;
                 }
-                // The switch where it is: a station on this map.
+                // The switch at the home station only: another station (5-2's pirate one)
+                // refuses it.
                 let Some(hero) = &world.hero else {
                     return false;
                 };
+                if world.map_id != home_map(hero.faction) {
+                    self.wants_home = true;
+                    return false;
+                }
                 let here = hero.motion.at(now);
                 if !world.equip_ready && dock_spot(world, hero.faction, here).is_none() {
                     return false;
