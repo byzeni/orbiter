@@ -297,8 +297,14 @@ impl SpinShip {
                 tracing::info!("spin ship: left the dock while switching");
             }
             if !fly {
+                // The spin ship stays still: dead, back at a station once revived; parked off
+                // a station, logged in on the ship flown instead.
                 hold(world, now, orders);
-                self.since = now;
+                if world.death.is_some() {
+                    self.since = now;
+                } else if now >= self.since + ANSWER {
+                    return Err("not at a station".into());
+                }
                 return Ok(());
             }
             if now >= self.since + DOCK_BUDGET {
@@ -649,6 +655,28 @@ mod tests {
         world.equip_ready = true;
         let (_, orders) = run.tick(&world, 8000);
         assert_eq!(orders.equip, vec![EquipOrder::Activate(SOLACE)]);
+    }
+
+    /// Seen live: the Phoenix parked in open space, never docked: logged in on the Solace.
+    #[test]
+    fn spun_off_a_station_it_logs_in_on_the_ship_flown() {
+        let mut run = Run::new(2);
+        let mut world = world(0);
+        world.hangar_ships[0].2 = false;
+        world.hangar_ships[1].2 = true;
+        run.tick(&world, 1000);
+        let (held, orders) = run.tick(&world, 2000);
+        assert!(held && orders.ask.is_empty() && orders.equip.is_empty());
+        let (held, orders) = run.tick(&world, 2000 + ANSWER);
+        assert!(held);
+        let hangar = world.hangar_of("ship_solace").unwrap();
+        assert_eq!(orders.ask, vec![FleetAsk::HangarHere(hangar)]);
+        // Dead meanwhile: waits for the revive instead.
+        let mut run = Run::new(2);
+        world.death = Some(Default::default());
+        run.tick(&world, 1000);
+        let (_, orders) = run.tick(&world, 1000 + 10 * ANSWER);
+        assert!(orders.ask.is_empty());
     }
 
     #[test]
