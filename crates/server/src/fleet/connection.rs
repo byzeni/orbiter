@@ -368,16 +368,15 @@ pub(super) fn tick_once(
                 Some(sell) if on_sell => Some(sell),
                 _ => play.loadout.as_ref(),
             };
-            let sent = game::bot::tick(
-                crew,
-                module.as_mut(),
-                world,
-                (&play.profile, &play.profile_name),
+            let brief = game::bot::Brief {
+                profile: &play.profile,
+                profile_name: &play.profile_name,
                 loadout,
-                &play.rotation,
-                &play.atlas,
+                rotation: &play.rotation,
+                atlas: &play.atlas,
                 now,
-            );
+            };
+            let sent = game::bot::tick(crew, module.as_mut(), world, brief);
             (sent, false)
         }
     }

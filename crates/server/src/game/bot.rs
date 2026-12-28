@@ -6,30 +6,11 @@
 //! wants, so a recording replayed into a `World` can drive it in a test, and a plugin can later be
 //! one more `Module`.
 
-use orbiter_protocol::{
-    AssemblyBuildRequest, AssemblyCollectAllRequest, AssemblyCollectRequest,
-    AttackAbortLaserRequest, AttackLaserRequest, AttackRocketRequest, AuctionBidRequest,
-    AuctionListRequest, Birthday2025ClaimRequest, Birthday2025GateEnterRequest,
-    Birthday2025PointRewardRequest, CaptainActionRequest, ChangeLeaderRequest,
-    DispatchCollectGateRewardRequest, DispatchCollectRetrieverRequest, DispatchGetGateListRequest,
-    DispatchGetRetrieverListCommandStatusType, DispatchGetRetrieverListRequest,
-    DispatchInstantCompleteRequest, DispatchSendGateRequest, DispatchSendRetrieverRequest,
-    GalaxyGateBuilderInfoRequest, GalaxyGateBuilderMultiEnergyRequest,
-    GalaxyGateBuilderSetupGateRequest, GroupInvitationBlockToggleRequest, GroupInvitationRequest,
-    HangarListRequest, HangarShipActivateShipRequest, HangarShipClearConfigRequest,
-    HangarShipEquipmentRequest, HangarShipLoadConfigRequest, HangarShipMoveItemsRequest,
-    HangarShipSaveConfigRequest, HarvestRequest, InstantRepairRequest, InvitationAcceptRequest,
-    InvitationCreationRequest, InvitationMode, InvitationModeModule, InvitationModeRequest,
-    InvitationRejectRequest, JumpRequest, KickMemberRequest, KillScreenOptionTypeModule,
-    KillScreenRepairRequest, LabItem, LabItemModule, LabUpdateItemRequest, LabUpdateRequest,
-    LeaveGroupRequest, LegacyModule, LoginRequest, LogoutCancelRequest, MenuActionRequest,
-    MenuActionRequestActionType, Message, OptionType, OptionalType, OreCountModule, OreType,
-    OreTypeModule, PetGearActivationRequest, PetGearType, PetGearTypeModule, PetRequest,
-    PetRequestType, ShipSelectRequest, SourceType, SynthesisInventoryRequest, TradeRequest,
-    TradeSellOreRequest, TrinityTrialsClaimPassRewardRequest,
-    TrinityTrialsDropLevelOptionalRequest, TrinityTrialsGateEnterRequest, TrinityTrialsUIRequest,
-    UIWindowUpdateRequest, VoyagersGateEnterRequest, VoyagersUIRequest,
-};
+use orbiter_protocol::{Message, OptionType, OptionalType};
+
+mod wire;
+
+pub use wire::{group_message, send};
 
 use super::atlas::Atlas;
 use super::behaviours::abilities::AbilityController;
@@ -728,22 +709,56 @@ pub fn hub_tick(
     danger.warn(world, profile, now, &mut crew.safety);
 }
 
+/// What a bot tick goes by besides the world.
+#[derive(Clone, Copy)]
+pub struct Brief<'a> {
+    /// The profile it runs on, and its name.
+    pub profile: &'a Profile,
+    pub profile_name: &'a str,
+    /// The library's template the profile names.
+    pub loadout: Option<&'a LoadoutTemplate>,
+    /// The account's Auto Rotation.
+    pub rotation: &'a rotation::Setup,
+    pub atlas: &'a Atlas,
+    pub now: Ms,
+}
+
 /// One bot tick: the safety first, which takes the ship when the hull is low or an enemy is after
 /// us, and the module only when it doesn't.
-/// `profile`: the profile it runs on, and its name; `loadout`: the library's template it names;
-/// `rotation`: the account's Auto Rotation.
-#[allow(clippy::too_many_arguments)]
 pub fn tick(
     crew: &mut Crew,
     module: &mut dyn Module,
     world: &mut World,
-    (profile, profile_name): (&Profile, &str),
-    loadout: Option<&LoadoutTemplate>,
-    rotation: &rotation::Setup,
-    atlas: &Atlas,
-    now: Ms,
+    brief: Brief,
 ) -> Vec<Message> {
     let mut orders = Orders::default();
+    if alive(crew, module, world, brief, &mut orders) {
+        chores(crew, module, world, brief, &mut orders);
+        // The account's view of its gate, ahead of the module's day being read below, whatever runs.
+        module.gate_floor(brief.rotation);
+        // In a galaxy gate the module has the ship: it repairs and leaves by itself.
+        let in_gate = module.in_gate(world);
+        fly(crew, module, world, brief, in_gate, &mut orders);
+        wrap_up(crew, module, world, brief, in_gate, &mut orders);
+    }
+    send(orders, world, brief.profile, brief.now)
+}
+
+/// What goes on dead or alive, then the revival: `false` while destroyed or just back, when
+/// nothing else goes on.
+fn alive(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    orders: &mut Orders,
+) -> bool {
+    let Brief {
+        profile,
+        rotation,
+        now,
+        ..
+    } = brief;
     world.gate_wave = module.gate_wave(world);
     if profile.module == ModuleKind::Hitac {
         world.dock_ring_scale = Some(f64::from(profile.hitac.dock_ring_scale_percent) / 100.0);
@@ -751,24 +766,35 @@ pub fn tick(
     (crew.auto_range).tick(world, profile.behaviours.auto_range, now);
     (crew.anti_push).note_death(world, profile, &mut crew.notes);
     crew.pvp_defense.note_death(world, profile, now);
-    clan_credits(crew, world, profile, (now, rotation.local), &mut orders);
+    clan_credits(crew, world, profile, (now, rotation.local), orders);
     crew.revive.strike_and_exit = module.strike_and_exit(world);
-    group_tick(crew, world, profile, now, &mut orders);
-    // Destroyed, or just back: nothing else goes on.
-    if !(crew.revive).tick(
-        world,
-        profile,
-        module.revive_in_gate(world),
-        now,
-        &mut orders,
-    ) {
+    group_tick(crew, world, profile, now, orders);
+    let alive = (crew.revive).tick(world, profile, module.revive_in_gate(world), now, orders);
+    if !alive {
         crew.safety.release();
         world.doing = Some("Reviving");
-        return send(orders, world, profile, now);
     }
+    alive
+}
+
+/// What needs no flying: repairs, the P.E.T., the group, the shop and the windows' tasks.
+fn chores(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    orders: &mut Orders,
+) {
+    let Brief {
+        profile,
+        profile_name,
+        rotation,
+        now,
+        ..
+    } = brief;
     crew.shop.tick(&world.shop, now);
-    crew.repair.tick(world, now, &mut orders);
-    crew.auto_cpu.tick(world, profile, now, &mut orders);
+    crew.repair.tick(world, now, orders);
+    crew.auto_cpu.tick(world, profile, now, orders);
     crew.pet.held = (crew.pvp_defense.pet_gear())
         .or_else(|| crew.pvp_helper.pet_gear())
         .or_else(|| module.pet_gear());
@@ -783,24 +809,24 @@ pub fn tick(
         .then(|| crew.fleet_locator.pick(world, profile, now))
         .flatten();
     crew.pet.locate = own.or(for_master);
-    crew.pet.tick(world, profile, now, &mut orders);
+    crew.pet.tick(world, profile, now, orders);
     crew.fleet_locator.tell(world, &mut crew.notes);
     super::behaviours::fleet_locator::post_wanted(module.wanted_npcs(world), &mut crew.notes);
-    crew.group.manage(world, profile, now, &mut orders);
-    crew.calendar.tick(world, profile, now, &mut orders);
-    crew.lab.tick(world, profile, now, &mut orders);
+    crew.group.manage(world, profile, now, orders);
+    crew.calendar.tick(world, profile, now, orders);
+    crew.lab.tick(world, profile, now, orders);
     world.lab_busy = crew.lab.busy(profile, now);
-    crew.trinity.tick(world, profile, now, &mut orders);
-    crew.nova.tick(world, profile, now, &mut orders);
-    crew.dispatch.tick(world, profile, now, &mut orders);
-    crew.gate_dispatch.tick(world, profile, now, &mut orders);
+    crew.trinity.tick(world, profile, now, orders);
+    crew.nova.tick(world, profile, now, orders);
+    crew.dispatch.tick(world, profile, now, orders);
+    crew.gate_dispatch.tick(world, profile, now, orders);
     let given_up = module.trek_given_up();
-    (crew.trek).tick(world, profile, given_up, rotation.wall, now, &mut orders);
-    crew.auction.tick(world, profile, now, &mut orders);
+    (crew.trek).tick(world, profile, given_up, rotation.wall, now, orders);
+    crew.auction.tick(world, profile, now, orders);
     crew.assembly
-        .tick(world, profile, now, local_time(rotation.local), &mut orders);
-    crew.upgrade.tick(world, profile, now, &mut orders);
-    (crew.tasks).tick(world, profile, &mut crew.shop, now, &mut orders);
+        .tick(world, profile, now, local_time(rotation.local), orders);
+    crew.upgrade.tick(world, profile, now, orders);
+    (crew.tasks).tick(world, profile, &mut crew.shop, now, orders);
     let reach = Reach {
         loadout: &mut crew.loadout,
         ask: &mut crew.ask,
@@ -808,12 +834,27 @@ pub fn tick(
         profile: profile_name,
         shop: &mut crew.shop,
     };
-    crew.custom_events
-        .tick(world, profile, now, &mut orders, reach);
-    // The account's view of its gate, ahead of the module's day being read below, whatever runs.
-    module.gate_floor(rotation);
-    // In a galaxy gate the module has the ship: it repairs and leaves by itself.
-    let in_gate = module.in_gate(world);
+    crew.custom_events.tick(world, profile, now, orders, reach);
+}
+
+/// The one thing that flies the ship now, the most urgent first, and the config and formation
+/// for it.
+fn fly(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    in_gate: bool,
+    orders: &mut Orders,
+) {
+    let Brief {
+        profile,
+        profile_name,
+        loadout,
+        atlas,
+        now,
+        ..
+    } = brief;
     // On the Galaxy Gate's spin ship: it only spins where it is and switches back; nothing else
     // flies it anywhere (no safety, travel, module trip, nor anything beside).
     let spin_ship = profile.module == ModuleKind::GalaxyGate
@@ -835,7 +876,7 @@ pub fn tick(
     world.detail = None;
     // As Auto Loadout's last tick left it (this one's comes below, if nothing comes first).
     world.loadout_waiting = crew.auto_loadout.waiting().map(str::to_owned);
-    let captcha = crew.captcha.tick(world, profile, now, &mut orders);
+    let captcha = crew.captcha.tick(world, profile, now, orders);
     // Selling ores, the safety flees enemies only; with the hull under the repair level it
     // repairs first (a ship revived with 1,000 HP flew off to sell and died, over and over).
     let hull_low = world.hero_hull() < crate::api::fraction(profile.safety.repair_hp_below_percent);
@@ -849,13 +890,11 @@ pub fn tick(
     // fleeing and travelling in the run config, roaming and collecting in the roam config,
     // repairing in the repair config.
     // A captcha first: nothing else flies or fires meanwhile.
-    // The PvP Helper as the module: its idle part runs too.
-    let idle_module = profile.module == ModuleKind::PvpHelper;
     let mode = if captcha {
         world.doing = Some("Captcha");
         crew.safety.yield_to_captcha(world);
         None
-    } else if crew.manual.jump(world, now, &mut orders) {
+    } else if crew.manual.jump(world, now, orders) {
         // In the module's place: nothing else flies meanwhile.
         world.doing = Some("Jumping");
         crew.safety.release();
@@ -863,7 +902,7 @@ pub fn tick(
     } else if spin_ship {
         world.doing = Some(profile.module.name());
         crew.safety.release();
-        module.tick(world, profile, now, &mut orders);
+        module.tick(world, profile, now, orders);
         world.detail = module.status(profile);
         // Still, whatever the module asked.
         orders.move_to = None;
@@ -873,11 +912,11 @@ pub fn tick(
         None
     } else if crew
         .anti_push
-        .tick(world, profile, now, &mut orders, &mut crew.ask)
+        .tick(world, profile, now, orders, &mut crew.ask)
     {
         world.doing = Some("Anti-push: fleeing");
         Some(profile.configs.run)
-    } else if crew.pvp_defense.tick(world, profile, now, &mut orders) {
+    } else if crew.pvp_defense.tick(world, profile, now, orders) {
         // An enemy player fights the hero: fought back (or fled) in the module's place.
         world.doing = Some(crew.pvp_defense.doing());
         crew.safety.release();
@@ -892,12 +931,12 @@ pub fn tick(
             loadout,
             atlas,
             now,
-            &mut orders,
+            orders,
         )
     {
         world.doing = Some("Auto Loadout");
         Some(profile.configs.run)
-    } else if safety && !crew.safety.tick(world, profile, now, &mut orders) {
+    } else if safety && !crew.safety.tick(world, profile, now, orders) {
         world.doing = Some(match crew.safety.escaping() {
             Escaping::Enemy | Escaping::Sight => "Fleeing",
             _ => "Repairing",
@@ -908,7 +947,7 @@ pub fn tick(
                 crew.safety.stay_here("Shared danger: keeping off");
             } else {
                 world.detail = Some(format!("Returning to {}", super::world::map_name(map)));
-                (crew.travel).tick_to(Some(map), world, profile, atlas, now, &mut orders);
+                (crew.travel).tick_to(Some(map), world, profile, atlas, now, orders);
                 if crew.travel.out_of_reach() == Some(map) {
                     crew.safety.stay_here("Could not route back to");
                 }
@@ -916,12 +955,12 @@ pub fn tick(
         }
         crew.safety.mode(profile)
     } else if !in_gate
-        && !(crew.ore_seller).tick(&mut crew.travel, world, profile, atlas, now, &mut orders)
+        && !(crew.ore_seller).tick(&mut crew.travel, world, profile, atlas, now, orders)
     {
         // Off to sell ores, in the run config as travelling.
         world.doing = Some("Ore Seller");
         Some(profile.configs.run)
-    } else if Manual::dock(&mut crew.travel, world, profile, atlas, now, &mut orders) {
+    } else if Manual::dock(&mut crew.travel, world, profile, atlas, now, orders) {
         // Asked for by hand to change the fit: Auto Loadout waits meanwhile.
         world.doing = Some("Docking");
         Some(profile.configs.run)
@@ -935,18 +974,18 @@ pub fn tick(
             loadout,
             atlas,
             now,
-            &mut orders,
+            orders,
         )
     {
         world.doing = Some("Auto Loadout");
         Some(profile.configs.run)
     } else if !in_gate
-        && !(crew.dock_switch).tick(&mut crew.travel, world, profile, atlas, now, &mut orders)
+        && !(crew.dock_switch).tick(&mut crew.travel, world, profile, atlas, now, orders)
     {
         world.doing = Some("Dock & switch");
         Some(profile.configs.run)
     } else if !in_gate
-        && !(crew.quest_giver).tick(&mut crew.travel, world, profile, atlas, now, &mut orders)
+        && !(crew.quest_giver).tick(&mut crew.travel, world, profile, atlas, now, orders)
     {
         world.doing = Some("Quest giver");
         world.detail = crew.quest_giver.status();
@@ -959,108 +998,142 @@ pub fn tick(
         atlas,
         now,
         crew.rotation.urgent_refusal(),
-        &mut orders,
+        orders,
     ) {
         world.doing = Some("Urgent quest");
         if let Some(ore) = orders.sell_for_quest.take() {
             crew.ore_seller.sell_for_quest(world, ore, now);
         }
         Some(orders.mode.take().unwrap_or(profile.configs.roam))
-    } else if !(crew.travel).tick_to(target, world, profile, atlas, now, &mut orders) {
-        world.doing = Some("Travelling");
-        if idle_module && let Some(map) = target {
-            world.detail = Some(format!("Travelling to {}", super::world::map_name(map)));
-        }
-        // A jump CPU's countdown is cancelled by firing: nothing on the way meanwhile.
-        if crew.travel.jumping() {
-            Some(profile.configs.run)
-        } else {
-            let mut mode = if module.on_the_way(world, profile, now, &mut orders) {
-                world.detail = module.status(profile);
-                orders.mode.take()
-            } else {
-                None
-            };
-            // The PvP Helper ticks after the module, the trip too; its fight mode only, not its
-            // idle one, over the trip's config.
-            if (crew.pvp_helper).tick(world, profile, idle_module, false, now, &mut orders) {
-                mode = orders.mode.take().or(mode);
-                world.detail = crew.pvp_helper.status(world);
-            }
-            orders.mode = None;
-            let mode = mode.unwrap_or(profile.configs.run);
-            // Crowd avoidance and Avoid NPCs under any module that isn't temporary: the travel
-            // to the working map too.
-            Some(move_away(
-                crew,
-                world,
-                profile,
-                mode,
-                in_gate,
-                now,
-                &mut orders,
-            ))
-        }
-    } else {
-        world.doing = Some(profile.module.name());
-        module.gate_exit(&crew.gate_exit);
-        module.tick(world, profile, now, &mut orders);
-        crew.group.hold(std::mem::take(&mut orders.invite_holds));
-        if let Some(until) = orders.group_pause.take() {
-            crew.group.pause(until);
-        }
-        world.detail = module.status(profile);
-        // Enemy players fought beside the module (PvP Helper), after it as a behaviour.
-        crew.pvp_helper
-            .tick(world, profile, idle_module, false, now, &mut orders);
-        if idle_module {
-            world.detail = Some(crew.pvp_helper.module_status(world, profile));
-        } else if let Some(status) = crew.pvp_helper.status(world) {
-            world.detail = Some(status);
-        }
-        if let Some(map) = crew.travel.out_of_reach() {
-            let why = format!(
-                "No way to {} known (or the level's too low)",
-                super::world::map_name(map)
-            );
-            world.detail = Some(match world.detail.take() {
-                Some(status) => format!("{why} · {status}"),
-                None => why,
-            });
-        }
-        if std::mem::take(&mut orders.visit_quest_giver) {
-            crew.quest_giver.visit(now, false);
-            crew.quest_giver.on_map(orders.quest_giver_map.take());
-            crew.quest_giver.to_take(orders.quest_giver_for.take());
-        }
-        if let Some(ore) = orders.sell_for_quest.take() {
-            crew.ore_seller.sell_for_quest(world, ore, now);
-        }
-        let mode = orders.mode.take().unwrap_or(profile.configs.roam);
-        // Crowd avoidance moves the hero on from the module's move, in a galaxy gate too; Avoid
-        // NPCs outside one.
-        Some(move_away(
-            crew,
-            world,
-            profile,
-            mode,
-            in_gate,
-            now,
-            &mut orders,
+    } else if !(crew.travel).tick_to(target, world, profile, atlas, now, orders) {
+        Some(on_the_trip(
+            crew, module, world, brief, in_gate, target, orders,
         ))
+    } else {
+        Some(at_work(crew, module, world, brief, in_gate, orders))
     };
     // A flight asked for by hand goes on where the bot asks for no other move.
     if !captcha {
-        Manual::follow(world, now, &mut orders);
+        Manual::follow(world, now, orders);
     }
     if let Some(mode) = mode {
-        crew.loadout.set(world, mode, now, &mut orders);
+        crew.loadout.set(world, mode, now, orders);
     }
+}
+
+/// On the way to the map it works on (`target`): what the module and the PvP Helper do on the
+/// side; the config to fly in.
+fn on_the_trip(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    in_gate: bool,
+    target: Option<u32>,
+    orders: &mut Orders,
+) -> ShipMode {
+    let Brief { profile, now, .. } = brief;
+    // The PvP Helper as the module: its idle part runs too.
+    let idle_module = profile.module == ModuleKind::PvpHelper;
+    world.doing = Some("Travelling");
+    if idle_module && let Some(map) = target {
+        world.detail = Some(format!("Travelling to {}", super::world::map_name(map)));
+    }
+    // A jump CPU's countdown is cancelled by firing: nothing on the way meanwhile.
+    if crew.travel.jumping() {
+        return profile.configs.run;
+    }
+    let mut mode = if module.on_the_way(world, profile, now, orders) {
+        world.detail = module.status(profile);
+        orders.mode.take()
+    } else {
+        None
+    };
+    // The PvP Helper ticks after the module, the trip too; its fight mode only, not its
+    // idle one, over the trip's config.
+    if (crew.pvp_helper).tick(world, profile, idle_module, false, now, orders) {
+        mode = orders.mode.take().or(mode);
+        world.detail = crew.pvp_helper.status(world);
+    }
+    orders.mode = None;
+    let mode = mode.unwrap_or(profile.configs.run);
+    // Crowd avoidance and Avoid NPCs under any module that isn't temporary: the travel
+    // to the working map too.
+    move_away(crew, world, profile, mode, in_gate, now, orders)
+}
+
+/// The module's job, with what goes beside it; the config to fly in.
+fn at_work(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    in_gate: bool,
+    orders: &mut Orders,
+) -> ShipMode {
+    let Brief { profile, now, .. } = brief;
+    let idle_module = profile.module == ModuleKind::PvpHelper;
+    world.doing = Some(profile.module.name());
+    module.gate_exit(&crew.gate_exit);
+    module.tick(world, profile, now, orders);
+    crew.group.hold(std::mem::take(&mut orders.invite_holds));
+    if let Some(until) = orders.group_pause.take() {
+        crew.group.pause(until);
+    }
+    world.detail = module.status(profile);
+    // Enemy players fought beside the module (PvP Helper), after it as a behaviour.
+    crew.pvp_helper
+        .tick(world, profile, idle_module, false, now, orders);
+    if idle_module {
+        world.detail = Some(crew.pvp_helper.module_status(world, profile));
+    } else if let Some(status) = crew.pvp_helper.status(world) {
+        world.detail = Some(status);
+    }
+    if let Some(map) = crew.travel.out_of_reach() {
+        let why = format!(
+            "No way to {} known (or the level's too low)",
+            super::world::map_name(map)
+        );
+        world.detail = Some(match world.detail.take() {
+            Some(status) => format!("{why} · {status}"),
+            None => why,
+        });
+    }
+    if std::mem::take(&mut orders.visit_quest_giver) {
+        crew.quest_giver.visit(now, false);
+        crew.quest_giver.on_map(orders.quest_giver_map.take());
+        crew.quest_giver.to_take(orders.quest_giver_for.take());
+    }
+    if let Some(ore) = orders.sell_for_quest.take() {
+        crew.ore_seller.sell_for_quest(world, ore, now);
+    }
+    let mode = orders.mode.take().unwrap_or(profile.configs.roam);
+    // Crowd avoidance moves the hero on from the module's move, in a galaxy gate too; Avoid
+    // NPCs outside one.
+    move_away(crew, world, profile, mode, in_gate, now, orders)
+}
+
+/// After the flying: abilities, Auto Rotation, and what the orders ask of the fleet and the shop.
+fn wrap_up(
+    crew: &mut Crew,
+    module: &mut dyn Module,
+    world: &mut World,
+    brief: Brief,
+    in_gate: bool,
+    orders: &mut Orders,
+) {
+    let Brief {
+        profile,
+        profile_name,
+        rotation,
+        now,
+        ..
+    } = brief;
     // After the module: what it pressed this tick isn't pressed again.
     // Deep Space Echoes keeps Orcus' assimilate to itself inside its gate.
     let orcus_held = profile.module == ModuleKind::DeepSpaceEchoes && in_gate;
     let abilities = &profile.behaviours.abilities;
-    (crew.abilities).tick(world, abilities, orcus_held, now, &mut orders);
+    (crew.abilities).tick(world, abilities, orcus_held, now, orders);
     let repairing = crew.safety.repairing(world, profile);
     // The module's hold, for the scheduler too.
     world.holds_switch = module.holds_switch(world, profile, now);
@@ -1079,7 +1152,7 @@ pub fn tick(
         now,
         repairing,
         events,
-        &mut orders,
+        orders,
         &mut crew.ask,
     );
     crew.rotation.tick(
@@ -1100,7 +1173,7 @@ pub fn tick(
     if let Some(ship) = crew.rotation.take_activate() {
         orders.equip.push(EquipOrder::Activate(ship));
     }
-    crew.human.tick(world, profile, now, &mut orders);
+    crew.human.tick(world, profile, now, orders);
     if let Some(recovery) = orders.recover.take() {
         crew.ask.push(FleetAsk::Recover(recovery));
     }
@@ -1112,18 +1185,17 @@ pub fn tick(
         });
     }
     crew.ask.append(&mut orders.ask);
-    if let Some(recovery) = (crew.stuck).tick(world, profile, &orders, &mut crew.gate_exit, now) {
+    if let Some(recovery) = (crew.stuck).tick(world, profile, orders, &mut crew.gate_exit, now) {
         crew.ask.push(FleetAsk::Recover(recovery));
     }
     for (tab, since) in std::mem::take(&mut orders.shop_fresh) {
-        (crew.shop).refresh_since(&tab, since, &world.shop, now, &mut orders);
+        (crew.shop).refresh_since(&tab, since, &world.shop, now, orders);
     }
     if let Some(loot) = orders.buy.take()
-        && let Err(why) = crew.shop.buy(&loot, &world.shop, now, &mut orders)
+        && let Err(why) = crew.shop.buy(&loot, &world.shop, now, orders)
     {
         tracing::debug!("shop: {loot} not bought yet: {why}");
     }
-    send(orders, world, profile, now)
 }
 
 /// The group automation, whatever the bot does, dead or stopped too: it goes with the session,
@@ -1325,615 +1397,6 @@ pub fn step(
     send(orders, world, profile, now)
 }
 
-/// The messages `orders` come to. A move goes around obstacles, waypoint by waypoint (see
-/// [`pathfinder::steer`]), through the world's flight plan (which the map shows); one to about
-/// where the hero already flies, or to about where it is, isn't sent. The connection sends at
-/// most one move every 200 ms, as the client does.
-pub fn send(orders: Orders, world: &mut World, profile: &Profile, now: Ms) -> Vec<Message> {
-    let mut sent = Vec::new();
-    // The logout window: cancelled, then closed; opened, then its
-    // logout button (see `connection::logout_request`).
-    if orders.cancel_logout {
-        sent.push(Message::LogoutCancelRequest(LogoutCancelRequest {}));
-        sent.push(logout_window(false));
-    }
-    // A move to where the hero is stops it.
-    if orders.stop
-        && let Some(here) = world.hero_at(now)
-    {
-        world.route = None;
-        sent.extend(
-            world
-                .move_hero(here.0, here.1, now)
-                .map(Message::MoveRequest),
-        );
-    }
-    if orders.logout {
-        sent.push(logout_window(true));
-        sent.push(logout_request());
-    }
-    // The kill screen's answer, with the login the client sends along; the connection fills in
-    // the session, and who it is when joined dead with no hero yet.
-    if let Some(kind) = orders.revive {
-        let hero = world.hero.as_ref();
-        sent.push(Message::KillScreenRepairRequest(KillScreenRepairRequest {
-            selection: Some(Box::new(KillScreenOptionTypeModule {
-                repairTypeValue: kind,
-            })),
-            requestModule: Some(Box::new(LoginRequest {
-                userID: hero.map_or(0, |h| h.user_id),
-                factionID: hero.map_or(0, |h| i16::try_from(h.faction).unwrap_or(0)),
-                ..Default::default()
-            })),
-        }));
-    }
-    if let Some(dock) = orders.instant_repair {
-        sent.push(requests::asset(dock));
-        sent.push(Message::InstantRepairRequest(InstantRepairRequest {
-            repairAssetId: dock,
-        }));
-    }
-    if orders.stop_firing && world.attacking.is_some() {
-        sent.push(Message::AttackAbortLaserRequest(AttackAbortLaserRequest {}));
-    }
-    sent.extend(orders.dispatch.into_iter().flat_map(dispatch_messages));
-    sent.extend(orders.windows.into_iter().flat_map(window_shown));
-    sent.extend(orders.assembly.into_iter().map(assembly_message));
-    for order in &orders.shop {
-        if let ShopOrder::Buy { loot, .. } = order {
-            // A refusal comes without the item's id: it's this one's.
-            world.shop.asked = Some(loot.clone());
-        }
-    }
-    sent.extend(orders.shop.into_iter().map(ShopOrder::message));
-    sent.extend(orders.equip.into_iter().map(equip_message));
-    if let Some(giver) = orders.quest_giver {
-        sent.push(requests::asset(giver));
-        sent.push(Message::QuestGiverApproachedRequest(
-            orbiter_protocol::QuestGiverApproachedRequest {
-                questGiverId: giver,
-            },
-        ));
-    }
-    sent.extend(orders.requests);
-    sent.extend(orders.auction.into_iter().map(auction_message));
-    sent.extend(orders.gg.map(gg_message));
-    sent.extend(orders.gate_dispatch.into_iter().map(gate_message));
-    sent.extend(orders.nova.map(nova_message));
-    sent.extend(orders.trinity.into_iter().map(trinity_message));
-    sent.extend(orders.voyagers.map(voyagers_message));
-    sent.extend(orders.fiesta.into_iter().map(fiesta_message));
-    sent.extend(orders.expedition.into_iter().map(ExpeditionOrder::message));
-    sent.extend(orders.clan.into_iter().map(clan_message));
-    for order in orders.skylab {
-        if let SkylabOrder::Transport { .. } = order
-            && let Some(why) = super::tasks::skylab::no_transport(world, profile, now)
-        {
-            tracing::warn!("skylab: transport not sent: {why}");
-            world.skylab.transport_held = Some(now);
-            continue;
-        }
-        sent.extend(skylab_messages(order, &mut world.skylab, now));
-    }
-    if let Some(order) = orders.lab {
-        sent.extend(lab_messages(order));
-    }
-    sent.extend(orders.group.into_iter().map(group_message));
-    // At a refinery: the trade opened, an ore's whole stack sold.
-    if let Some(refinery) = orders.trade {
-        sent.push(requests::asset(refinery));
-        sent.push(Message::TradeRequest(TradeRequest {}));
-    }
-    if let Some((ore, count)) = orders.sell_ore
-        && let Ok(ore) = OreType::from_i16(i16::try_from(ore).unwrap_or(-1))
-    {
-        sent.push(Message::TradeSellOreRequest(TradeSellOreRequest {
-            toSell: Some(Box::new(OreCountModule {
-                oreType: Some(Box::new(OreTypeModule { typeValue: ore })),
-                count,
-            })),
-        }));
-    }
-    // The config switch; the connection adds the session.
-    if let Some(config) = orders.config
-        && let Some(hero) = &world.hero
-    {
-        sent.push(Message::LegacyModule(LegacyModule {
-            message: format!("S|CFG|{config}|{}|", hero.user_id),
-        }));
-    }
-    for item in orders.use_buttons {
-        sent.push(requests::button(item));
-    }
-    for message in orders.legacy {
-        sent.push(Message::LegacyModule(LegacyModule { message }));
-    }
-    // From the item bar: a one-shot item is activated,
-    // a switch selected.
-    for item in orders.use_items {
-        let one_shot = world.menu.get(&item).is_some_and(|i| i.one_shot);
-        sent.push(Message::MenuActionRequest(MenuActionRequest {
-            menuItemId: item,
-            actionType: if one_shot {
-                MenuActionRequestActionType::ACTIVATE
-            } else {
-                MenuActionRequestActionType::SELECT
-            },
-            sourceType: SourceType::ITEM_BAR,
-        }));
-    }
-    // The client's jump key (`KeyBoardExecuteEvent.JumpGate`): an empty request; the server
-    // takes the gate the ship is at. Never while the server has the gate cooling down
-    // (`World::jump_blocked_until`), whichever part of the bot asks.
-    if orders.jump && now >= world.jump_blocked_until {
-        sent.push(Message::JumpRequest(JumpRequest {}));
-    }
-    if let Some(entity) = (orders.forget_retries).and_then(|hash| world.entities.get_mut(&hash)) {
-        entity.retries = 0;
-    }
-    // An ore is harvested, a box collected.
-    if let Some(hash) = orders.collect {
-        let ore = world.entities.get(&hash).is_some_and(|e| e.kind == "ore");
-        if ore {
-            world.note_collect(&hash, now);
-            sent.push(Message::HarvestRequest(HarvestRequest { itemHash: hash }));
-        } else if let Some(request) = collect_request(world, &hash, now) {
-            world.note_collect(&hash, now);
-            sent.push(Message::CollectBoxRequest(request));
-        }
-    }
-    if let Some(to) = orders.out_of_map
-        && world
-            .hero
-            .as_ref()
-            .is_some_and(|h| distance(h.motion.to, to) > SAME_TARGET)
-    {
-        sent.extend(
-            world
-                .move_hero_out(to.0, to.1, now)
-                .map(Message::MoveRequest),
-        );
-    }
-    if let Some(to) = orders
-        .move_to
-        .filter(|_| orders.out_of_map.is_none())
-        .and_then(|to| pathfinder::steer(world, profile, to, now))
-        && let Some(hero) = &world.hero
-    {
-        let near = |(x, y): (i32, i32), limit: f64| distance((x, y), to) <= limit;
-        let flying = hero.motion.moving(now);
-        if !((flying && near(hero.motion.to, SAME_TARGET)) || near(hero.motion.at(now), HERE)) {
-            sent.extend(world.move_hero(to.0, to.1, now).map(Message::MoveRequest));
-        }
-    }
-    // Lock, then fire, as the Unity client: the lock's radius is its
-    // ship's, the laser request's y 0 and its x never a multiple of 3.
-    if let Some(lock) = orders.select {
-        sent.push(Message::ShipSelectRequest(ShipSelectRequest {
-            targetId: lock.target,
-            targetX: lock.target_x,
-            targetY: lock.target_y,
-            posX: lock.pos_x,
-            posY: lock.pos_y,
-            clickX: lock.click_x,
-            clickY: lock.click_y,
-            radius: 60,
-        }));
-    }
-    // The server doesn't confirm a gear it switches to; a gear asked for is on until a
-    // `PetGearSelectCommand` says otherwise, not asked for again and again.
-    for order in &orders.pet {
-        match *order {
-            PetOrder::Gear(id) => world.pet.gear = Some(id),
-            PetOrder::Locate(_) => world.pet.gear = Some(gear::ENEMY_LOCATOR),
-            _ => {}
-        }
-    }
-    sent.extend(orders.pet.into_iter().map(pet_message));
-    for item in orders.activate_items {
-        sent.push(Message::MenuActionRequest(MenuActionRequest {
-            menuItemId: item,
-            actionType: MenuActionRequestActionType::ACTIVATE,
-            sourceType: SourceType::ITEM_BAR,
-        }));
-    }
-    // A rocket as the Unity client fires it: y negated, and the sum never a multiple of 3.
-    if let Some(rocket) = orders.rocket {
-        let y = -rocket.y;
-        let y = if (rocket.x + y) % 3 == 0 { y + 1 } else { y };
-        sent.push(Message::AttackRocketRequest(AttackRocketRequest {
-            targetId: rocket.target,
-            targetX: rocket.x,
-            targetY: y,
-        }));
-    }
-    sent.extend(orders.cbs.iter().map(|o| o.message()));
-    if let Some(fire) = orders.fire {
-        let x = if fire.x % 3 == 0 { fire.x + 1 } else { fire.x };
-        sent.push(Message::AttackLaserRequest(AttackLaserRequest {
-            targetId: fire.target,
-            targetX: x,
-            targetY: 0,
-        }));
-    }
-    sent
-}
-
-/// The messages a dispatch order comes to; the retrievers' list again after an instant one.
-fn dispatch_messages(order: DispatchOrder) -> Vec<Message> {
-    let list = || {
-        Message::DispatchGetRetrieverListRequest(DispatchGetRetrieverListRequest {
-            statusType: DispatchGetRetrieverListCommandStatusType::IN_PROGRESS,
-        })
-    };
-    match order {
-        DispatchOrder::List => vec![list()],
-        DispatchOrder::Hire(id) => vec![Message::DispatchSendRetrieverRequest(
-            DispatchSendRetrieverRequest {
-                dispatchId: i32::from(id),
-            },
-        )],
-        DispatchOrder::Collect(slot) => vec![Message::DispatchCollectRetrieverRequest(
-            DispatchCollectRetrieverRequest { slotId: slot },
-        )],
-        DispatchOrder::Instant(slot) => vec![
-            Message::DispatchInstantCompleteRequest(DispatchInstantCompleteRequest {
-                slotId: slot,
-            }),
-            list(),
-        ],
-    }
-}
-
-/// A window shown as on a Unity server: its frame shown, then its button pressed.
-fn window_shown(window: &str) -> [Message; 2] {
-    [
-        Message::UIWindowUpdateRequest(UIWindowUpdateRequest {
-            itemId: window.into(),
-            height: 200,
-            width: 200,
-            posX: 0,
-            posY: 0,
-            maximized: true,
-        }),
-        requests::button(window),
-    ]
-}
-
-/// The message an assembly order comes to.
-fn assembly_message(order: AssemblyOrder) -> Message {
-    match order {
-        AssemblyOrder::Open => Message::SynthesisInventoryRequest(SynthesisInventoryRequest {}),
-        AssemblyOrder::Build { recipe, amount } => {
-            Message::AssemblyBuildRequest(AssemblyBuildRequest {
-                recipeLootId: recipe,
-                amount,
-                targetItemId: 0,
-            })
-        }
-        AssemblyOrder::Collect(recipe) => Message::AssemblyCollectRequest(AssemblyCollectRequest {
-            targetItemId: 0,
-            recipeLootId: recipe,
-        }),
-        // The amount of an upgrade is the item's upgrade level after it (a new item is 0), not
-        // how many levels it goes up: the server refuses one below the item's level.
-        AssemblyOrder::Upgrade { recipe, item, to } => {
-            Message::AssemblyBuildRequest(AssemblyBuildRequest {
-                recipeLootId: recipe,
-                amount: i64::from(to - 1),
-                targetItemId: item,
-            })
-        }
-        AssemblyOrder::CollectUpgrades(keys) => {
-            Message::AssemblyCollectAllRequest(AssemblyCollectAllRequest {
-                allRequests: (keys.into_iter())
-                    .map(|(recipe, item)| {
-                        Some(Box::new(AssemblyCollectRequest {
-                            targetItemId: item,
-                            recipeLootId: recipe,
-                        }))
-                    })
-                    .collect(),
-            })
-        }
-    }
-}
-
-/// The message a hangar order comes to.
-fn equip_message(order: EquipOrder) -> Message {
-    use super::behaviours::auto_loadout::Move;
-    tracing::debug!("equip order: {order:?}");
-    match order {
-        EquipOrder::List => Message::HangarListRequest(HangarListRequest {}),
-        EquipOrder::Fetch(ship) => {
-            Message::HangarShipEquipmentRequest(HangarShipEquipmentRequest { shipId: ship })
-        }
-        EquipOrder::Move(Move {
-            config,
-            hangar,
-            on,
-            drone,
-            row,
-            equip,
-            items,
-        }) => Message::HangarShipMoveItemsRequest(HangarShipMoveItemsRequest {
-            slotSet: row.into(),
-            droneId: drone,
-            source: if equip { "inventory" } else { on }.into(),
-            hangarId: hangar as i32,
-            destination: if equip { on } else { "inventory" }.into(),
-            items,
-            index: 0,
-            configId: config,
-        }),
-        EquipOrder::Clear { config, ship } => {
-            Message::HangarShipClearConfigRequest(HangarShipClearConfigRequest {
-                wipe: 0,
-                configId: config,
-                shipId: ship,
-            })
-        }
-        EquipOrder::Load(ship) => {
-            Message::HangarShipLoadConfigRequest(HangarShipLoadConfigRequest { shipId: ship })
-        }
-        EquipOrder::Save(ship) => {
-            Message::HangarShipSaveConfigRequest(HangarShipSaveConfigRequest { shipId: ship })
-        }
-        EquipOrder::Activate(ship) => {
-            Message::HangarShipActivateShipRequest(HangarShipActivateShipRequest { shipId: ship })
-        }
-        EquipOrder::RepairModule(item) => Message::HangarShipRepairModuleRequest(
-            orbiter_protocol::HangarShipRepairModuleRequest { itemId: item },
-        ),
-        EquipOrder::CpuAmmo { item, ammo } => Message::HangarShipAutoBuyCpuAmmoRequest(
-            orbiter_protocol::HangarShipAutoBuyCpuAmmoRequest {
-                itemId: item,
-                ammoLootId: ammo,
-            },
-        ),
-        EquipOrder::SellDrone(drone) => {
-            Message::HangarShipSellDroneRequest(orbiter_protocol::HangarShipSellDroneRequest {
-                droneId: drone.into(),
-            })
-        }
-    }
-}
-
-/// The message an auction order comes to.
-fn auction_message(order: AuctionOrder) -> Message {
-    match order {
-        AuctionOrder::List => Message::AuctionListRequest(AuctionListRequest {
-            auctionType: String::new(),
-        }),
-        AuctionOrder::Bid { loot, kind, price } => Message::AuctionBidRequest(AuctionBidRequest {
-            lootId: loot,
-            price,
-            r#type: kind,
-        }),
-    }
-}
-
-/// The message a gate dispatch order comes to.
-fn gate_message(order: GateOrder) -> Message {
-    match order {
-        GateOrder::List => Message::DispatchGetGateListRequest(DispatchGetGateListRequest {}),
-        GateOrder::Send(id) => {
-            Message::DispatchSendGateRequest(DispatchSendGateRequest { gateId: id })
-        }
-        GateOrder::Collect(id) => {
-            Message::DispatchCollectGateRewardRequest(DispatchCollectGateRewardRequest {
-                gateId: id,
-            })
-        }
-    }
-}
-
-/// The message a Trinity Trials order comes to.
-fn trinity_message(order: TrinityOrder) -> Message {
-    match order {
-        TrinityOrder::Info(kind) => {
-            Message::TrinityTrialsUIRequest(TrinityTrialsUIRequest { optionalType: kind })
-        }
-        TrinityOrder::Upgrade { cost, amount } => {
-            Message::TrinityTrialsDropLevelOptionalRequest(TrinityTrialsDropLevelOptionalRequest {
-                costLootId: cost,
-                costLootAmount: amount,
-            })
-        }
-        TrinityOrder::Claim { vip } => {
-            Message::TrinityTrialsClaimPassRewardRequest(TrinityTrialsClaimPassRewardRequest {
-                isVip: vip,
-                rewardLevel: 0,
-            })
-        }
-        TrinityOrder::Enter {
-            attribute,
-            difficulty,
-        } => Message::TrinityTrialsGateEnterRequest(TrinityTrialsGateEnterRequest {
-            attributeType: attribute,
-            difficulty,
-        }),
-    }
-}
-
-/// The message a P.E.T. order comes to, as the client's P.E.T. window asks. A launch says
-/// launch, not toggle: a toggle sent while the server already has it out (the last launch not
-/// shown yet) would call it back in.
-fn pet_message(order: PetOrder) -> Message {
-    match order {
-        PetOrder::Gear(gear) => Message::PetGearActivationRequest(PetGearActivationRequest {
-            gearTypeToActivate: PetGearType::from_i16(gear)
-                .ok()
-                .map(|gear| Box::new(PetGearTypeModule { typeValue: gear })),
-            optParam: 0,
-        }),
-        PetOrder::Locate(npc) => Message::PetGearActivationRequest(PetGearActivationRequest {
-            gearTypeToActivate: Some(Box::new(PetGearTypeModule {
-                typeValue: PetGearType::ENEMY_LOCATOR,
-            })),
-            optParam: npc,
-        }),
-        other => Message::PetRequest(PetRequest {
-            petRequestType: match other {
-                PetOrder::Launch => PetRequestType::LAUNCH,
-                PetOrder::PutAway => PetRequestType::DEACTIVATE,
-                PetOrder::Repair => PetRequestType::REPAIR_DESTROYED_PET,
-                _ => PetRequestType::HOTKEY_BUY_FUEL,
-            },
-        }),
-    }
-}
-
-/// The message a galaxy gate builder order comes to.
-fn gg_message(order: GgOrder) -> Message {
-    match order {
-        GgOrder::Info => Message::GalaxyGateBuilderInfoRequest(GalaxyGateBuilderInfoRequest {}),
-        GgOrder::Spin {
-            gate,
-            amount,
-            multiplier,
-        } => Message::GalaxyGateBuilderMultiEnergyRequest(GalaxyGateBuilderMultiEnergyRequest {
-            gateId: gate,
-            spinAmount: i8::try_from(amount).unwrap_or(1),
-            useMultiplier: multiplier,
-        }),
-        GgOrder::Place(gate) => {
-            Message::GalaxyGateBuilderSetupGateRequest(GalaxyGateBuilderSetupGateRequest {
-                gateId: gate,
-            })
-        }
-    }
-}
-
-/// The message a N.O.V.A. order comes to.
-fn nova_message(order: NovaOrder) -> Message {
-    let (command, id) = match order {
-        NovaOrder::Roster => ("getRosterList", 0),
-        NovaOrder::Toggle(id) => ("updateActiveCaptain", id),
-    };
-    Message::CaptainActionRequest(CaptainActionRequest {
-        command: command.into(),
-        captainId: id,
-        perkId: 0,
-        upgradeLevel: 0,
-    })
-}
-
-/// The message a Voyager's Ascent order comes to.
-fn voyagers_message(order: VoyagersOrder) -> Message {
-    match order {
-        VoyagersOrder::Info => Message::VoyagersUIRequest(VoyagersUIRequest {}),
-        VoyagersOrder::Enter { level, free } => {
-            Message::VoyagersGateEnterRequest(VoyagersGateEnterRequest {
-                instanceLevel: level,
-                isFree: free,
-            })
-        }
-    }
-}
-
-/// The message a Fiesta Gate order comes to.
-fn fiesta_message(order: FiestaOrder) -> Message {
-    match order {
-        FiestaOrder::Info => {
-            Message::Birthday2025PointRewardRequest(Birthday2025PointRewardRequest {
-                openWindow: true,
-            })
-        }
-        // Level 0: every level reached.
-        FiestaOrder::Claim => {
-            Message::Birthday2025ClaimRequest(Birthday2025ClaimRequest { rewardLevel: 0 })
-        }
-        FiestaOrder::Open(portal) => requests::asset(portal),
-        FiestaOrder::Enter(tier) => {
-            Message::Birthday2025GateEnterRequest(Birthday2025GateEnterRequest {
-                level: crate::game::world::FiestaWindow::wire_level(tier),
-            })
-        }
-    }
-}
-
-/// The message a clan order comes to.
-fn clan_message(order: ClanOrder) -> Message {
-    match order {
-        ClanOrder::Record => super::clan::record(),
-        ClanOrder::Payout {
-            user_id,
-            amount,
-            reason,
-        } => super::clan::payout(user_id, amount, reason),
-    }
-}
-
-/// The messages a Skylab order comes to, noted as asked at `now`: the Skylab window waits on
-/// the answers.
-fn skylab_messages(order: SkylabOrder, skylab: &mut Skylab, now: Ms) -> Vec<Message> {
-    use orbiter_protocol::{SkylabPurchaseRobotRequest, SkylabViewModuleRequest};
-    let view = |skylab: &mut Skylab, module: &str| {
-        skylab.views_asked.insert(module.into(), now);
-        Message::SkylabViewModuleRequest(SkylabViewModuleRequest {
-            moduleName: module.into(),
-        })
-    };
-    match order {
-        SkylabOrder::Refresh => {
-            skylab.main_asked = Some(now);
-            vec![requests::skylab("", "", 0, 0)]
-        }
-        SkylabOrder::Upgrade(construction) => {
-            skylab.upgrade_asked = Some((construction.into(), now));
-            vec![requests::skylab(construction, "upgrade", 0, 0)]
-        }
-        SkylabOrder::View(module) => vec![view(skylab, module)],
-        SkylabOrder::BuyRobot { construction, tier } => {
-            skylab.robot_bought_for = Some(construction.into());
-            vec![Message::SkylabPurchaseRobotRequest(
-                SkylabPurchaseRobotRequest {
-                    construction: construction.into(),
-                    robotType: tier,
-                },
-            )]
-        }
-        // As the game's own Send: the transport module's page opened, then the transport from
-        // it in the free mode (none named).
-        SkylabOrder::Transport { promerium, seprom } => {
-            let page = view(skylab, TRANSPORT_MODULE);
-            skylab.transport_asked = Some(now);
-            vec![
-                page,
-                requests::skylab(TRANSPORT_MODULE, "startTransport", promerium, seprom),
-            ]
-        }
-    }
-}
-
-/// The messages a lab order comes to: the lab asked for, a slot topped up, or both.
-fn lab_messages(order: LabOrder) -> Vec<Message> {
-    let mut sent = Vec::new();
-    match order {
-        LabOrder::Ask => sent.push(Message::LabUpdateRequest(LabUpdateRequest {})),
-        order @ (LabOrder::TopUp { slot, ore, units }
-        | LabOrder::AskAndTopUp { slot, ore, units }) => {
-            if matches!(order, LabOrder::AskAndTopUp { .. }) {
-                sent.push(Message::LabUpdateRequest(LabUpdateRequest {}));
-            }
-            if let (Ok(item), Ok(ore)) = (
-                LabItem::from_i16(i16::try_from(slot).unwrap_or(-1)),
-                OreType::from_i16(i16::try_from(ore).unwrap_or(-1)),
-            ) {
-                sent.push(Message::LabUpdateItemRequest(LabUpdateItemRequest {
-                    itemToUpdate: Some(Box::new(LabItemModule { itemValue: item })),
-                    updateWith: Some(Box::new(OreCountModule {
-                        oreType: Some(Box::new(OreTypeModule { typeValue: ore })),
-                        count: units,
-                    })),
-                }));
-            }
-        }
-    }
-    sent
-}
-
 /// The hour and the day of the week (0 Monday) of `local`.
 fn local_time(local: chrono::NaiveDateTime) -> (u32, usize) {
     use chrono::{Datelike, Timelike};
@@ -1941,106 +1404,6 @@ fn local_time(local: chrono::NaiveDateTime) -> (u32, usize) {
         local.hour(),
         local.weekday().num_days_from_monday() as usize,
     )
-}
-
-/// The message a group order comes to.
-pub fn group_message(order: GroupOrder) -> Message {
-    match order {
-        GroupOrder::ToggleBlock => {
-            Message::GroupInvitationBlockToggleRequest(GroupInvitationBlockToggleRequest {})
-        }
-        GroupOrder::Open(open) => Message::InvitationModeRequest(InvitationModeRequest {
-            mode: Some(Box::new(InvitationModeModule {
-                mode: if open {
-                    InvitationMode::FREE_FOR_ALL
-                } else {
-                    InvitationMode::BOSS_ONLY
-                },
-            })),
-        }),
-        GroupOrder::Accept(id) => {
-            Message::InvitationAcceptRequest(InvitationAcceptRequest { inviterId: id })
-        }
-        GroupOrder::InviteName(name) => {
-            Message::InvitationCreationRequest(InvitationCreationRequest { name })
-        }
-        GroupOrder::InviteId(id) => {
-            Message::GroupInvitationRequest(GroupInvitationRequest { candidateId: id })
-        }
-        GroupOrder::Leave => Message::LeaveGroupRequest(LeaveGroupRequest {}),
-        GroupOrder::Kick(id) => Message::KickMemberRequest(KickMemberRequest { memberId: id }),
-        GroupOrder::Lead(id) => Message::ChangeLeaderRequest(ChangeLeaderRequest { memberId: id }),
-        GroupOrder::Decline(id) => {
-            Message::InvitationRejectRequest(InvitationRejectRequest { inviterId: id })
-        }
-    }
-}
-
-#[cfg(test)]
-mod equip_message_tests {
-    use super::*;
-
-    #[test]
-    fn a_buy_cpus_ammo_goes_as_the_hangars_auto_buy_request() {
-        let order = EquipOrder::CpuAmmo {
-            item: 42,
-            ammo: "ammunition_laser_ucb-100".into(),
-        };
-        assert_eq!(
-            equip_message(order),
-            Message::HangarShipAutoBuyCpuAmmoRequest(
-                orbiter_protocol::HangarShipAutoBuyCpuAmmoRequest {
-                    itemId: 42,
-                    ammoLootId: "ammunition_laser_ucb-100".into(),
-                }
-            )
-        );
-    }
-}
-
-#[cfg(test)]
-mod assembly_message_tests {
-    use super::*;
-
-    #[test]
-    fn an_upgrade_asks_for_the_level_after_it_not_the_levels_up() {
-        // An L4 copy (upgrade level 3) to L5 asks for upgrade level 4.
-        let order = AssemblyOrder::Upgrade {
-            recipe: "upgrade_upgrade-class2".into(),
-            item: 89,
-            to: 5,
-        };
-        assert_eq!(
-            assembly_message(order),
-            Message::AssemblyBuildRequest(AssemblyBuildRequest {
-                recipeLootId: "upgrade_upgrade-class2".into(),
-                amount: 4,
-                targetItemId: 89,
-            })
-        );
-    }
-}
-
-#[cfg(test)]
-mod pet_message_tests {
-    use super::*;
-
-    #[test]
-    fn a_launch_asks_to_launch_not_to_toggle() {
-        let request = |kind| {
-            Message::PetRequest(PetRequest {
-                petRequestType: kind,
-            })
-        };
-        assert_eq!(
-            pet_message(PetOrder::Launch),
-            request(PetRequestType::LAUNCH)
-        );
-        assert_eq!(
-            pet_message(PetOrder::PutAway),
-            request(PetRequestType::DEACTIVATE)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2239,11 +1602,14 @@ mod pvp_helper_tests {
                     &mut crew,
                     m.as_mut(),
                     world,
-                    (&profile, "p"),
-                    None,
-                    &setup,
-                    atlas,
-                    now,
+                    Brief {
+                        profile: &profile,
+                        profile_name: "p",
+                        loadout: None,
+                        rotation: &setup,
+                        atlas,
+                        now,
+                    },
                 )
             })
             .collect()
@@ -2308,8 +1674,19 @@ mod pvp_helper_tests {
         let mut m = super::module(ModuleKind::NpcKiller, 1);
         let setup = rotation::Setup::default();
         let mut at = |crew: &mut Crew, world: &mut World, profile: &Profile, now| {
-            let p = (profile, "p");
-            tick(crew, m.as_mut(), world, p, None, &setup, &atlas, now);
+            tick(
+                crew,
+                m.as_mut(),
+                world,
+                Brief {
+                    profile,
+                    profile_name: "p",
+                    loadout: None,
+                    rotation: &setup,
+                    atlas: &atlas,
+                    now,
+                },
+            );
         };
         at(&mut crew, &mut world, &profile, 1000);
         assert_eq!(world.doing, Some("Travelling"));
@@ -2456,11 +1833,14 @@ mod spin_ship_tests {
                 &mut crew,
                 m.as_mut(),
                 world,
-                (&profile, "p"),
-                None,
-                &setup,
-                &atlas,
-                now,
+                Brief {
+                    profile: &profile,
+                    profile_name: "p",
+                    loadout: None,
+                    rotation: &setup,
+                    atlas: &atlas,
+                    now,
+                },
             );
             assert!(
                 !sent.iter().any(|m| matches!(m, Message::MoveRequest(_))),
@@ -2515,16 +1895,18 @@ mod replay_bot {
             rest = &rest[8 + len..];
             while next_tick < ms {
                 if world.hero.is_some() {
-                    let me = (&profile, "default");
                     let sent = tick(
                         &mut crew,
                         module.as_mut(),
                         &mut world,
-                        me,
-                        None,
-                        &rotation,
-                        &atlas,
-                        next_tick,
+                        Brief {
+                            profile: &profile,
+                            profile_name: "default",
+                            loadout: None,
+                            rotation: &rotation,
+                            atlas: &atlas,
+                            now: next_tick,
+                        },
                     );
                     let at = world.hero.as_ref().map(|h| h.motion.at(next_tick));
                     let line = format!(
@@ -2623,11 +2005,14 @@ mod sell_ship_tests {
                 &mut crew,
                 m.as_mut(),
                 world,
-                (profile, "p"),
-                Some(&sell),
-                &setup,
-                &atlas,
-                now,
+                Brief {
+                    profile,
+                    profile_name: "p",
+                    loadout: Some(&sell),
+                    rotation: &setup,
+                    atlas: &atlas,
+                    now,
+                },
             );
             world.doing
         };
