@@ -58,7 +58,7 @@ pub enum Area {
 impl Area {
     pub(crate) fn contains(&self, (px, py): (f64, f64)) -> bool {
         match self {
-            Self::Circle { x, y, r } => (px - x).hypot(py - y) < *r,
+            Self::Circle { x, y, r } => dist((px, py), (*x, *y)) < *r,
             Self::Polygon(points) => {
                 // Even-odd ray casting.
                 let mut inside = false;
@@ -105,13 +105,15 @@ impl Area {
             && a.1.max(b.1) >= y0 - by
     }
 
-    /// `p` is within `by` of a polygon's edge.
-    fn edge_within(&self, p: (f64, f64), by: f64) -> bool {
+    /// `p` is in it, or for a polygon within `by` of its edge.
+    fn holds(&self, p: (f64, f64), by: f64) -> bool {
         match self {
             Self::Polygon(points) => {
-                self.near(p, p, by) && edges(points).any(|(c, d)| segment_distance(c, d, p) < by)
+                self.near(p, p, by)
+                    && (self.contains(p)
+                        || edges(points).any(|(c, d)| segment_distance(c, d, p) < by))
             }
-            Self::Circle { .. } => false,
+            Self::Circle { .. } => self.contains(p),
         }
     }
 
@@ -378,9 +380,7 @@ pub fn closest_distance(areas: &[Area], p: (i32, i32), size: (i32, i32)) -> f64 
 
 /// `p` is outside every area and [`EDGE_CLEARANCE`] off every wall's edge.
 fn free(areas: &[Area], p: (f64, f64)) -> bool {
-    !areas
-        .iter()
-        .any(|a| a.contains(p) || a.edge_within(p, EDGE_CLEARANCE))
+    !areas.iter().any(|a| a.holds(p, EDGE_CLEARANCE))
 }
 
 /// `p`, or the nearest point to it outside every area, off every wall's edge and within the
@@ -388,15 +388,11 @@ fn free(areas: &[Area], p: (f64, f64)) -> bool {
 fn fix(areas: &[Area], p: (f64, f64), size: (i32, i32), margin: f64) -> (f64, f64) {
     let (w, h) = (f64::from(size.0), f64::from(size.1));
     let free = |q: (f64, f64)| free(areas, q);
-    let mut q = p;
-    if let Some(area) = areas
-        .iter()
-        .find(|a| a.contains(q) || a.edge_within(q, EDGE_CLEARANCE))
-    {
-        q = area.to_side(q, margin);
-    }
+    let held = areas.iter().find(|a| a.holds(p, EDGE_CLEARANCE));
+    let mut q = held.map_or(p, |area| area.to_side(p, margin));
     q = (q.0.clamp(0.0, w), q.1.clamp(0.0, h));
-    if free(q) {
+    // Most points are in the open: found free just now.
+    if (held.is_none() && q == p) || free(q) {
         return q;
     }
     let (mut angle, mut distance) = (0.0_f64, 0.0_f64);
@@ -724,7 +720,7 @@ mod tests {
         for p in areas[0].points(CORNER_CLEARANCE) {
             let m = CORNER_CLEARANCE - 0.5;
             assert!((p.1 - 7168.0).abs() >= m || (p.1 - 7083.0).abs() >= m);
-            assert!(!areas[0].edge_within(p, m), "{p:?}");
+            assert!(!areas[0].holds(p, m), "{p:?}");
         }
         // A goal in a wall or on its edge comes out of it, off every edge.
         for goal in [(10800, 7160), (10287, 7168), (10287, 7180), (11264, 7100)] {

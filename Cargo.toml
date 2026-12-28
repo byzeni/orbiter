@@ -33,7 +33,7 @@ iced-x86 = { version = "1.22.0", default-features = false, features = [
 ] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "std"] }
 rust-embed = { version = "8.14.0", features = ["mime-guess"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
 tauri = "2.13.0"

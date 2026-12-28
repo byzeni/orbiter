@@ -1,6 +1,8 @@
 //! Auto Loadout's template library: templates made, edited, captured from the ship's fit and
 //! previewed.
 
+use std::sync::Arc;
+
 use super::{Fleet, LOADOUTS_FILE, LoadoutsFile, State, taken, valid_name};
 use crate::api::{ApiError, FleetEvent, LoadoutTemplate, Reply};
 use crate::game;
@@ -36,6 +38,7 @@ impl Fleet {
         let mut profiles = state.profiles.clone();
         let profile = profiles
             .get_mut(&account.profile)
+            .map(Arc::make_mut)
             .ok_or_else(|| ApiError::new("The account's profile is gone"))?;
         let name = template.name.clone();
         profile.behaviours.auto_loadout.template = Some(name.clone());
@@ -111,7 +114,7 @@ impl Fleet {
         to: Option<&str>,
     ) -> Result<(), ApiError> {
         let mut profiles = state.profiles.clone();
-        for profile in profiles.values_mut() {
+        for profile in profiles.values_mut().map(Arc::make_mut) {
             let picks = (profile.behaviours.auto_loadout.templates_mut())
                 .chain([&mut profile.palladium.sell_loadout]);
             for pick in picks.filter(|p| p.as_deref() == Some(name)) {

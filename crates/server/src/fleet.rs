@@ -160,7 +160,7 @@ struct State {
     accounts: Vec<Account>,
     /// The account groups, in their order.
     groups: Vec<AccountGroup>,
-    profiles: BTreeMap<String, Profile>,
+    profiles: BTreeMap<String, Arc<Profile>>,
     /// Each profile's revision (see `NamedProfile::revision`).
     profile_revisions: BTreeMap<String, u64>,
     /// Where the jump gates lead, learned by every account's jumps.
@@ -255,7 +255,7 @@ impl HoldWhy {
 
 #[derive(Serialize, Deserialize)]
 struct ProfilesFile {
-    profiles: BTreeMap<String, Profile>,
+    profiles: BTreeMap<String, Arc<Profile>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -527,7 +527,7 @@ impl Fleet {
             .map(|f| f.loadouts)
             .unwrap_or_default();
         let profiles = (data.read_json::<ProfilesFile>(PROFILES_FILE)?).map_or_else(
-            || BTreeMap::from([(DEFAULT_PROFILE.to_owned(), Profile::default())]),
+            || BTreeMap::from([(DEFAULT_PROFILE.to_owned(), Arc::default())]),
             |f| f.profiles,
         );
         let rotation_plans = (data.read_json::<RotationPlansFile>(ROTATION_PLANS_FILE)?)
@@ -1863,7 +1863,7 @@ impl Fleet {
             return;
         }
         let mut profiles = state.profiles.clone();
-        for profile in profiles.values_mut() {
+        for profile in profiles.values_mut().map(Arc::make_mut) {
             let row = profile.collect.boxes.entry(kind.to_owned()).or_default();
             if let Some(wait) = collect::unseeded_wait(kind, row.wait_ms) {
                 row.wait_ms = wait;
@@ -1879,7 +1879,7 @@ impl Fleet {
     fn saw_npc(&self, name: &str, map: Option<u32>) {
         let key = game::modules::npc_key(name);
         let mut state = self.state.lock().unwrap();
-        let known = |p: &Profile| {
+        let known = |p: &Arc<Profile>| {
             (p.npc_killer.npcs.get(&key)).is_some_and(|row| {
                 map.is_none_or(|m| row.maps.contains(&m))
                     && npc_killer::unseeded_radius(&key, row.radius).is_none()
@@ -1889,7 +1889,7 @@ impl Fleet {
             return;
         }
         let mut profiles = state.profiles.clone();
-        for profile in profiles.values_mut() {
+        for profile in profiles.values_mut().map(Arc::make_mut) {
             let row = profile.npc_killer.npcs.entry(key.clone()).or_default();
             if let Some(radius) = npc_killer::unseeded_radius(&key, row.radius) {
                 row.radius = radius;
@@ -1970,7 +1970,8 @@ impl Fleet {
         };
         let mut state = self.state.lock().unwrap();
         let mut profiles = state.profiles.clone();
-        let kept = (profiles.get_mut(profile)).and_then(|p| p.players.get_mut(&player));
+        let kept =
+            (profiles.get_mut(profile)).and_then(|p| Arc::make_mut(p).players.get_mut(&player));
         if let Some(kept) = kept {
             kept.username.clone_from(&name);
         }
@@ -1996,14 +1997,14 @@ impl Fleet {
         if !updater.due(profile, Instant::now()) {
             return None;
         }
-        let mut changed = profile.clone();
+        let mut changed = Profile::clone(profile);
         let (ask, said) = updater.step(&mut changed, &in_view);
         if let Some(said) = said {
             tracing::info!(account = %account, profile = %name, "username updater: {said}");
         }
-        if state.profiles.get(name) != Some(&changed) {
+        if **profile != changed {
             let mut profiles = state.profiles.clone();
-            profiles.insert(name.to_owned(), changed);
+            profiles.insert(name.to_owned(), Arc::new(changed));
             // Not fatal: the name is looked up again on the next pass.
             let _ = self.save_profiles(state, profiles);
         }
@@ -2019,14 +2020,14 @@ impl Fleet {
     ) -> Option<String> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
-        let mut profile = state.profiles.get(name)?.clone();
+        let mut profile = Profile::clone(state.profiles.get(name)?);
         let said = answer(
             state.usernames.entry(name.to_owned()).or_default(),
             &mut profile,
         );
-        if state.profiles.get(name) != Some(&profile) {
+        if state.profiles.get(name).is_none_or(|p| **p != profile) {
             let mut profiles = state.profiles.clone();
-            profiles.insert(name.to_owned(), profile);
+            profiles.insert(name.to_owned(), Arc::new(profile));
             let _ = self.save_profiles(state, profiles);
         }
         Some(said)
@@ -2102,7 +2103,7 @@ impl State {
 
     /// The profile `account` flies on now, and its name: Auto Rotation's, an event's, the
     /// scheduled hour's or its own, running the module a gate's fallback puts instead.
-    fn flown(&self, account: &Account) -> (String, Profile) {
+    fn flown(&self, account: &Account) -> (String, Arc<Profile>) {
         let live = self.live.get(&account.id);
         resolve(
             live.and_then(|l| l.rotation.as_ref()),
@@ -2131,7 +2132,7 @@ impl State {
 
     /// Account `id`'s own profile, whatever it flies now.
     fn own_profile(&self, id: &str) -> Option<&Profile> {
-        (self.find(id).ok()).and_then(|a| self.profiles.get(&a.profile))
+        (self.find(id).ok()).and_then(|a| self.profile(&a.profile).ok())
     }
 
     /// The scheduled hour `account` runs, which may run another profile, module or map.
@@ -2227,12 +2228,12 @@ impl State {
         named(&self.profiles, |name, profile| NamedProfile {
             revision: revision(&name),
             name,
-            profile,
+            profile: Profile::clone(&profile),
         })
     }
 
     fn profile(&self, name: &str) -> Result<&Profile, ApiError> {
-        self.profiles.get(name).ok_or_else(|| no_profile(name))
+        (self.profiles.get(name).map(|p| &**p)).ok_or_else(|| no_profile(name))
     }
 
     /// Account `id`'s game connection, while it's in the game.
@@ -2465,7 +2466,7 @@ fn account_from(
     id: String,
     input: AccountInput,
     saved: Option<&Account>,
-    profiles: &BTreeMap<String, Profile>,
+    profiles: &BTreeMap<String, Arc<Profile>>,
     groups: &[AccountGroup],
 ) -> Result<Account, ApiError> {
     if !profiles.contains_key(&input.profile) {
@@ -2581,13 +2582,18 @@ fn resolve(
     instead: Option<ModuleKind>,
     hour: Option<&Brush>,
     own: &str,
-    profiles: &BTreeMap<String, Profile>,
-) -> (String, Profile) {
+    profiles: &BTreeMap<String, Arc<Profile>>,
+) -> (String, Arc<Profile>) {
     let (name, rotated) = resolve_name(rotation, event, hour, own, profiles);
     let mut profile = profiles.get(&name).cloned().unwrap_or_default();
-    profile.module = resolve_module(profile.module, rotated, rotation, instead, hour);
-    if !rotated && let Some(hour) = hour {
-        profile.working_map = hour.working_map.or(profile.working_map);
+    let module = resolve_module(profile.module, rotated, rotation, instead, hour);
+    let map = (hour.filter(|_| !rotated))
+        .and_then(|h| h.working_map)
+        .or(profile.working_map);
+    // Shared as it is, copied only for a change: a bot asks for it every tick.
+    if (module, map) != (profile.module, profile.working_map) {
+        let profile = Arc::make_mut(&mut profile);
+        (profile.module, profile.working_map) = (module, map);
     }
     (name, profile)
 }
@@ -2598,7 +2604,7 @@ fn resolve_name(
     event: Option<&String>,
     hour: Option<&Brush>,
     own: &str,
-    profiles: &BTreeMap<String, Profile>,
+    profiles: &BTreeMap<String, Arc<Profile>>,
 ) -> (String, bool) {
     let known = |p: &String| profiles.contains_key(p);
     let rotated = rotation.and_then(|t| t.profile.clone()).filter(known);
@@ -3467,7 +3473,10 @@ mod tests {
             })
             .is_err()
         );
-        assert_eq!(fleet.state.lock().unwrap().profiles["farm"], wide);
+        assert_eq!(
+            fleet.state.lock().unwrap().profiles["farm"],
+            wide.clone().into()
+        );
 
         // The account follows its profile's new name; a profile in use, or the last, stays.
         call(Call::RenameProfile {
@@ -3537,7 +3546,7 @@ mod tests {
         drop(fleet);
         let fleet = fleet_at(&dir).await;
         assert_eq!(names(&fleet), ["main"]);
-        assert_eq!(fleet.state.lock().unwrap().profiles["main"], wide);
+        assert_eq!(fleet.state.lock().unwrap().profiles["main"], wide.into());
         assert_eq!(view(&fleet, &id).profile, "main");
     }
 
@@ -3786,7 +3795,7 @@ mod tests {
                 working_map: Some(1),
                 ..Profile::default()
             };
-            profiles.insert(name.to_owned(), profile);
+            profiles.insert(name.to_owned(), Arc::new(profile));
         }
         let hour = Brush {
             run: true,
@@ -3869,8 +3878,8 @@ mod tests {
         let set = |out_until: i64| {
             let mut state = fleet.state.lock().unwrap();
             let mut profiles = state.profiles.clone();
-            profiles.get_mut(DEFAULT_PROFILE).unwrap().module = gate;
-            profiles.insert("other".into(), Profile::default());
+            Arc::make_mut(profiles.get_mut(DEFAULT_PROFILE).unwrap()).module = gate;
+            profiles.insert("other".into(), Arc::default());
             state.profiles = profiles;
             let mark = unavailable_until("test_gate", out_until, GateSource::NoAttempts, wall);
             state
@@ -5012,7 +5021,7 @@ mod tests {
         let module = ModuleKind::NpcKiller;
         bulk(&fleet, &[&a], BulkAction::SetModule { module });
         assert_eq!(shown(&mut events).get(&b), Some(&module));
-        let mut profile = fleet.state.lock().unwrap().profiles[DEFAULT_PROFILE].clone();
+        let mut profile = Profile::clone(&fleet.state.lock().unwrap().profiles[DEFAULT_PROFILE]);
         profile.module = ModuleKind::Collect;
         fleet
             .call(Call::UpdateProfile {

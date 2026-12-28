@@ -46,7 +46,7 @@ pub(super) struct BotGame {
     /// The account's name and its profile's.
     pub(super) account: String,
     pub(super) profile_name: String,
-    pub(super) profile: Profile,
+    pub(super) profile: Arc<Profile>,
     /// The library's template the profile's Auto Loadout names.
     pub(super) loadout: Option<LoadoutTemplate>,
     /// The library's template Palladium's sell ship wears.

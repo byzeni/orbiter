@@ -4,6 +4,7 @@
 //! updated, nothing removed, accounts in the game left alone.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -167,7 +168,7 @@ pub(super) fn apply_set(
     set: BackupSet,
     keys: &[String],
     busy: impl Fn(&str) -> bool,
-    profiles: &BTreeMap<String, Profile>,
+    profiles: &BTreeMap<String, Arc<Profile>>,
 ) -> Applied {
     let mut accounts = local.to_vec();
     let mut groups = local_groups.to_vec();

@@ -181,7 +181,7 @@ impl Fleet {
                 let mut profiles = state.profiles.clone();
                 for id in ids {
                     let name = &state.find(id)?.profile;
-                    if let Some(p) = profiles.get_mut(name) {
+                    if let Some(p) = profiles.get_mut(name).map(Arc::make_mut) {
                         p.module = module;
                     }
                 }
@@ -204,7 +204,7 @@ impl Fleet {
                 let mut refused = 0;
                 for id in ids {
                     let name = &state.find(id)?.profile;
-                    let Some(p) = profiles.get_mut(name) else {
+                    let Some(p) = profiles.get_mut(name).map(Arc::make_mut) else {
                         refused += 1;
                         continue;
                     };

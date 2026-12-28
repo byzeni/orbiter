@@ -5,11 +5,16 @@
 pub type P = (f64, f64);
 
 pub fn distance(a: (i32, i32), b: (i32, i32)) -> f64 {
-    f64::from(a.0 - b.0).hypot(f64::from(a.1 - b.1))
+    dist(
+        (f64::from(a.0), f64::from(a.1)),
+        (f64::from(b.0), f64::from(b.1)),
+    )
 }
 
+/// Not `hypot`: several times slower, for ranges a map's points never reach.
 pub fn dist(a: P, b: P) -> f64 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// The angle from `from` toward `to`, in radians from east.

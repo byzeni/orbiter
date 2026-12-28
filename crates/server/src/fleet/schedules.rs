@@ -219,7 +219,7 @@ impl Fleet {
         to: Option<&str>,
     ) -> Result<(), ApiError> {
         let mut profiles = state.profiles.clone();
-        for profile in profiles.values_mut() {
+        for profile in profiles.values_mut().map(Arc::make_mut) {
             if profile.scheduler.schedule.as_deref() == Some(name) {
                 profile.scheduler.schedule = to.map(str::to_owned);
             }

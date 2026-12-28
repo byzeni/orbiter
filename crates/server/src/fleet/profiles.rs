@@ -65,8 +65,8 @@ impl Fleet {
     ) -> Result<Reply, ApiError> {
         let name = profile_name(&name, &state.profiles)?;
         let profile = match from {
-            Some(from) => state.profile(&from)?.clone(),
-            None => Profile::default(),
+            Some(from) => Arc::new(state.profile(&from)?.clone()),
+            None => Arc::default(),
         };
         let mut profiles = state.profiles.clone();
         profiles.insert(name, profile);
@@ -236,7 +236,7 @@ impl Fleet {
         }
         let account_off = profile.misc.disconnect_account;
         let mut profiles = state.profiles.clone();
-        profiles.insert(name.clone(), *profile);
+        profiles.insert(name.clone(), Arc::from(profile));
         self.save_profiles(state, profiles)?;
         // Its schedule turned on or off, or changed: at once.
         self.follow_schedules(state);
@@ -281,7 +281,7 @@ impl Fleet {
     pub(super) fn save_profiles(
         &self,
         state: &mut State,
-        profiles: BTreeMap<String, Profile>,
+        profiles: BTreeMap<String, Arc<Profile>>,
     ) -> Result<(), ApiError> {
         let file = ProfilesFile { profiles };
         self.write(PROFILES_FILE, "profiles", &file)?;
@@ -337,7 +337,7 @@ fn put(
 /// `name` trimmed, if it's fit for a new profile: not empty, not too long, not taken.
 pub(super) fn profile_name(
     name: &str,
-    profiles: &BTreeMap<String, Profile>,
+    profiles: &BTreeMap<String, Arc<Profile>>,
 ) -> Result<String, ApiError> {
     let name = valid_name(name, "A profile", 40)?;
     if profiles.contains_key(&name) {
