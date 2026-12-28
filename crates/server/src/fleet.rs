@@ -2059,8 +2059,11 @@ impl Fleet {
     }
 
     fn upserted(&self, state: &State, id: &str) {
+        // No UI is connected: one that comes starts with the accounts as they are.
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(account) = state.find(id) {
-            // No receivers just means no UI is connected.
             let _ = (self.events).send(Event::Account(Arc::new(state.update(account))));
         }
     }

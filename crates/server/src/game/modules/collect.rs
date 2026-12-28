@@ -258,8 +258,13 @@ impl Collect {
         }
         let speed = f64::from(hero.speed);
         let worth = |e: &Entity| value(world, here, speed, e, &boxes, now);
-        let best = (boxes.iter().map(|&e| (e, rank(e), worth(e))))
-            .min_by(|a, b| a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)));
+        // Worth is only looked at among the best ranked: it takes every other box into account.
+        let ranked: Vec<_> = boxes.iter().map(|&e| (e, rank(e))).collect();
+        let first = ranked.iter().map(|&(_, r)| r).min();
+        let best = (ranked.iter())
+            .filter(|&&(_, r)| Some(r) == first)
+            .map(|&(e, r)| (e, r, worth(e)))
+            .min_by(|a, b| b.2.total_cmp(&a.2));
         match (current, best) {
             (Some(c), Some((_, rank_b, worth_b)))
                 if now >= c.collected_until
@@ -575,6 +580,7 @@ pub(crate) fn collectable<'w>(
         .and_then(|m| profile.preferred.get(&m))
         .filter(|z| !z.is_empty());
     let avoided = world.map_id.and_then(|m| profile.avoided.get(&m));
+    let npcs = avoid_npcs::areas(world, profile);
     let can_collect = |e: &&Entity| {
         let at = (e.x, e.y);
         let wanted = rows(&e.detail).is_some_and(|b| b.collect);
@@ -597,7 +603,7 @@ pub(crate) fn collectable<'w>(
             && !avoided.is_some_and(|z| z.contains(at, size))
             && !zones.iter().any(|z| z.contains(point))
             && !danger.iter().any(|&d| distance(d, at) < DANGER)
-            && !avoid_npcs::near_avoided(world, profile, at)
+            && !npcs.iter().any(|a| a.contains(point))
             && pathfinder::closest_distance(areas, at, size) <= REACHABLE
             && !(settings.ignore_contested && contested(world, at, ours, hero.speed, now))
     };
