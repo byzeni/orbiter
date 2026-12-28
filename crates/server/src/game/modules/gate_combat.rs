@@ -301,8 +301,9 @@ impl GateMover {
             .filter(|n| n.id != target.id && !n.passive)
             .map(|n| (n.at, n.reach, n.speed))
             .collect();
+        // Never off the map: there the server stops the ship at the edge, in the radiation.
         let back = self.herd.step(target.id, target.at, t, radius, &herd, drag);
-        back.or(dest)
+        back.map(|p| clamp_in(p, t.size)).or(dest)
     }
 
     /// The top-left third while the hero's away from it.
@@ -1093,6 +1094,26 @@ mod tests {
         let far = [npc(2, (14_000.0, 6000.0))];
         m.step(&tick(hero, &open), &target((10_000.0, 6000.0)), &far, &tn);
         assert!(!m.retreating());
+    }
+
+    /// Seen live in Zeta: the target on the top edge, the herd below, the back-off off the map.
+    #[test]
+    fn a_herd_back_off_stays_on_the_map() {
+        let open = |p: P| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= 21_000.0 && p.1 <= 13_500.0;
+        let mut tn = tuning();
+        tn.drag = false;
+        let mut m = GateMover::new(7);
+        let (mut hero, mut lowest) = ((8000.0, 300.0), f64::MAX);
+        let herd = [npc(2, (8100.0, 500.0)), npc(3, (8300.0, 450.0))];
+        for i in 0..40 {
+            let mut t = tick(hero, &open);
+            t.now = i * 250;
+            if let Some(to) = m.step(&t, &target((7900.0, -90.0)), &herd, &tn) {
+                lowest = lowest.min(to.1);
+                hero = to;
+            }
+        }
+        assert!(lowest >= 300.0, "{lowest}");
     }
 
     #[test]

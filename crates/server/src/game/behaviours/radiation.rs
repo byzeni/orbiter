@@ -36,6 +36,11 @@ impl RadiationExit {
             }
             _ => world.middle(),
         };
+        // Into the map too: a clear spot along the edge would keep it on the edge, in the
+        // radiation (a gate's edge).
+        let (w, h) = world.size();
+        let m = PAST as i32;
+        let to = (to.0.clamp(m, (w - m).max(m)), to.1.clamp(m, (h - m).max(m)));
         orders.move_to = Some(to);
         true
     }
@@ -70,5 +75,22 @@ mod tests {
         let mut orders = Orders::default();
         assert!(exit.tick(&world, 0, &mut orders));
         assert_eq!(orders.move_to, Some(world.middle()));
+    }
+
+    /// Seen live in a gate: slid along its top edge, the last clear spot beside it on the edge.
+    #[test]
+    fn on_the_edge_the_way_out_is_into_the_map() {
+        let mut world = with_hero(hero(494));
+        let mut exit = RadiationExit::default();
+        let ship = world.hero.as_mut().unwrap();
+        ship.motion = Motion::still(8100, 2);
+        exit.tick(&world, 0, &mut Orders::default());
+        let ship = world.hero.as_mut().unwrap();
+        ship.motion = Motion::still(8080, 0);
+        ship.in_radiation = true;
+        let mut orders = Orders::default();
+        assert!(exit.tick(&world, 0, &mut orders));
+        let (x, y) = orders.move_to.unwrap();
+        assert!(x > 8100 && y >= PAST as i32, "{x},{y}");
     }
 }
